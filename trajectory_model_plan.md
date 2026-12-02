@@ -5,6 +5,8 @@
 
 The simulator already exists. This plan only says *what* to generate and *how* to package it, not how to simulate.
 
+> **Since this plan was written:** the code's window is no longer a fixed $K$ history chunks plus $N$ future chunks. It is one budget of 35 chunks of 100 ms (3.5 s) that history and future share, with positions counted from the newest observed chunk, padding where a trajectory is shorter, and a generator for throws with bounces. See "Trajectory model" in the README. The numbers in this document describe the original 0.5 s + 0.5 s window.
+
 ---
 
 ## 0. Goal of this stage

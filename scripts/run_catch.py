@@ -22,7 +22,7 @@ import numpy as np
 
 from catcher.mujoco_scene import (N_ARM, add_path_to_scene, build_model, default_camera, ready_pose_clear,
                                   render_frames, run_catch, set_ball)
-from catcher.planning import ReplanPlanner, particle_predictor_for, synthetic_predictor_for
+from catcher.planning import ReplanPlanner, board_materials_for, particle_predictor_for, synthetic_predictor_for
 from catcher.throws import sample_stage_throw
 
 PLANNERS = {"oracle": lambda pf: None,
@@ -72,7 +72,7 @@ def main():
     ap.add_argument("--predictor", choices=["gaussian", "particle"], default="gaussian")
     ap.add_argument("--pillar", choices=["front", "blocking"], default=None,
                     help="front: pillar 0.75-1.4 m out; blocking: straight ahead, the arm must go left or right of it")
-    ap.add_argument("--occlusion", action="store_true", help="the belief only sharpens while the ball is visible")
+    ap.add_argument("--occlusion", action="store_true", help="the ball is only observed while the camera can see it")
     ap.add_argument("--eval", type=int, default=0, help="run N throws headless and report the catch rate")
     ap.add_argument("--viewer", action="store_true", help="replay in the MuJoCo viewer (use mjpython on macOS)")
     ap.add_argument("--out", type=str, default=None, help="GIF path (default outputs/catch_stage{S}_seed{N}.gif)")
@@ -80,7 +80,7 @@ def main():
 
     rng = np.random.default_rng(args.seed)
     factory = particle_predictor_for if args.predictor == "particle" else synthetic_predictor_for
-    planner = PLANNERS[args.planner](factory(0, args.occlusion))
+    planner = PLANNERS[args.planner](factory(0, args.occlusion, board_materials=board_materials_for(args.stage)))
     label = args.controller if planner is None else args.planner
     if args.eval:
         results = [run_catch(sample_stage_throw(args.stage, rng, pillar=args.pillar, room_ok=ready_pose_clear),

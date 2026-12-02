@@ -3,6 +3,11 @@
     python scripts/train_trajectory.py --split train --steps 20000 --name e2
     python scripts/train_trajectory.py --split overfit --steps 5000 --name e1
     python scripts/train_trajectory.py --split train --steps 20000 --noise 0.005 --name e4
+    python scripts/train_trajectory.py --data data/bounce2 --split train --steps 20000 --noise 0.005 --name b2
+
+A window is 3.5 s, shared between history and future. A horizon is only trained and scored by
+trajectories long enough to reach it: Stage 1 clips (1 s) cover the first 0.9 s, bounce data
+(3 s, scripts/generate_trajectories.py --bounce-stage) up to 2.9 s.
 
 By default this trains on the model's own rollouts with balanced history lengths. For the plan's
 original section 3 and 5 behaviour, pass --rollout-fraction 0 --history-sampling t_now_first.
@@ -42,7 +47,8 @@ def start_wandb(args: argparse.Namespace, cfg: TrajectoryConfig, out: Path):
 def eval_log(prefix: str, scores: dict) -> dict:
     """Scalar metrics for wandb, in metres. Per-horizon lists stay in metrics.json."""
     logged = {f"{prefix}/{k}": v for k, v in scores.items() if not isinstance(v, list)}
-    logged[f"{prefix}/sigma_mean_m"] = sum(scores["sigma_by_chunk"]) / len(scores["sigma_by_chunk"])
+    sigmas = [s for s in scores["sigma_by_chunk"] if s is not None]  # None: no trajectory reaches that horizon
+    logged[f"{prefix}/sigma_mean_m"] = sum(sigmas) / len(sigmas)
     return logged
 
 
@@ -89,7 +95,8 @@ def main():
         if run is not None:
             run.log(eval_log(f"eval_{split_name}", scored), step=step)
         # Latest weights, so inference can run while training continues.
-        torch.save({"model": model.state_dict(), "config": vars(args), "step": step}, out / "latest.pt")
+        torch.save({"model": model.state_dict(), "config": vars(args), "model_config": asdict(cfg), "step": step},
+                   out / "latest.pt")
         history.append({"step": step, "loss": loss, **{k: scored[k] for k in
                         ("teacher_forced_rmse", "one_chunk_rmse", "rollout_rmse", "coverage_90")}})
         print(f"step {step:6d}  loss {loss:9.2f}  teacher-forced {100 * scored['teacher_forced_rmse']:6.2f} cm  "
@@ -109,13 +116,13 @@ def main():
         scores["test_rooms"] = evaluate_split(model, test, args.noise)
         scores["test_rooms_full_history"] = evaluate_split(model, test, args.noise, full_history=True)
         scores["test_rooms_shuffled_walls"] = evaluate_split(model, test, args.noise, shuffle_walls=True)
-    torch.save({"model": model.state_dict(), "config": vars(args)}, out / "model.pt")
+    torch.save({"model": model.state_dict(), "config": vars(args), "model_config": asdict(cfg)}, out / "model.pt")
     (out / "metrics.json").write_text(json.dumps({"args": vars(args), "history": history, "scores": scores,
                                                   "seconds": time.time() - start}, indent=1))
     print("FINAL")
     for name, s in scores.items():
         print(f"  {name:28s} teacher-forced {100 * s['teacher_forced_rmse']:6.2f}  1-chunk {100 * s['one_chunk_rmse']:6.2f}  "
-              f"rollout {100 * s['rollout_rmse']:6.2f}  final step {100 * s['rollout_rmse_final_step']:6.2f}  "
+              f"rollout {100 * s['rollout_rmse']:6.2f}  at {s['final_step_horizon_s']:.1f} s {100 * s['rollout_rmse_final_step']:6.2f}  "
               f"baseline {100 * s['baseline_rmse']:6.2f} cm  coverage {s['coverage_90']:.2f}", flush=True)
     print(f"saved {out}  ({time.time() - start:.0f} s)", flush=True)
     if run is not None:

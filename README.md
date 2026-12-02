@@ -73,13 +73,34 @@ uv run python scripts/run_catch.py --stage 4 --eval 50 --controller diffik
 The architecture and experiments are specified in `trajectory_model_plan.md`. The code is in
 `catcher/trajectory/` (`config`, `generate_data`, `dataset`, `windows`, `model`, `train`, `evaluate`).
 
+The model's window is 3.5 s (35 chunks of 100 ms, 34 tokens), and history and future share
+it: a window with 0.1 s of history predicts 3.4 s ahead, one with 3 s of history predicts
+0.5 s. Positions are counted from "now" (the newest observed chunk), so "two chunks ahead" is
+the same position vector whatever the split. The plan's window was a fixed 0.5 s of history
+and 0.5 s ahead; catching needs to see further, since the catch is 0.8–2 s away when the arm
+has to start moving, and by then little of the throw has been seen. Future chunks past the end
+of a trajectory are padding, left out of the loss and the metrics, so a horizon is only
+trained by trajectories long enough to reach it:
+
+| Data | Length | Trains |
+|---|---|---|
+| Stage 1, no bounces (`data/stage1`) | 1 s | up to 0.9 s ahead (and up to 0.9 s of history). Longer no-bounce throws are too rare to sample: 1.4% of tries stay clear for 1.25 s, almost none for 1.5 s. |
+| Bounce data (`data/bounce<stage>`) | 3 s | up to 2.9 s ahead. The rooms and throws of a catching stage (`--bounce-stage 1-4`, optionally `--pillar`). |
+
 ```bash
 uv run python scripts/generate_trajectories.py                                  # data/stage1: no-bounce throws, section 2
+uv run python scripts/generate_trajectories.py --bounce-stage 2                 # data/bounce2: 3 s throws with one bounce (~5 min)
 uv run python scripts/plot_trajectories.py                                      # E0 plot of random throws
 uv run python scripts/train_trajectory.py --split overfit --steps 20000 --name e1
 uv run python scripts/train_trajectory.py --split train --steps 20000 --name e2  # add --per-room N, --noise 0.005
+uv run python scripts/train_trajectory.py --data data/bounce2 --split train --steps 20000 --noise 0.005 --name b2
 uv run python scripts/animate_prediction.py --run e2 --split test_rooms --n 3   # GIFs of predictions over time
 ```
+
+No model has been trained with this window or on bounce data yet. The plan's section 7 pass
+criteria were written for the 0.5 s window and no bounces. A rollout runs one pass per chunk
+predicted, so predict only as far as the planner needs. The room's point cloud still carries
+no materials (the room files of the bounce data store them, in `panels`).
 
 Training logs to Weights & Biases (project `robot-catcher`) if you've run `uv run wandb login`,
 and otherwise saves the log locally for a later `wandb sync`. Pass `--wandb disabled` to turn it off.
@@ -88,16 +109,16 @@ and `metrics.json` with the per-horizon numbers.
 
 ## Uncertainty-aware planning
 
-The planners in `catcher/planning.py` act on a Gaussian belief over the ball's future
-positions (`catcher/belief.py`) instead of the ground truth. The trajectory model isn't
-wired in yet, so `SyntheticPredictor` stands in for it: it returns a per-axis mean and
-std whose std grows with the prediction horizon and with each bounce ahead, and the
-mean carries a matching random error, so the belief is calibrated. `GaussianBelief.sample`
-draws whole trajectories from it (exact Gaussian marginals at every time, smooth in time).
+The planners in `catcher/planning.py` act on a belief over the ball's future positions
+(`catcher/belief.py`) instead of the ground truth. The trajectory model isn't wired in yet,
+so a simulated predictor stands in for it, limited to what the model could know (see
+"Simulated predictions" below). `GaussianBelief` holds what the model outputs, a per-axis
+mean and std per step, and `GaussianBelief.sample` draws whole trajectories from it (exact
+Gaussian marginals at every time, smooth in time).
 
 | Planner | What it does |
 |---|---|
-| mean-only (`ReplanPlanner(use_uncertainty=False)`) | Fixes the catch time at `t_plan`, then re-plans every 50 ms on the sharper belief until 0.1 s before the catch, steering toward the catch pose for the belief's planning path. Each segment is a cubic that starts from the reference's current position and velocity, so the arm never stops between re-plans. |
+| mean-only (`ReplanPlanner(use_uncertainty=False)`) | Fixes the catch time at `t_plan`, then re-plans every 50 ms on the sharper belief until 0.1 s before the catch, steering toward the catch pose for the belief's planning path. Each segment starts from the reference's current position and velocity, so the arm never stops between re-plans. It speeds up over 0.1 s, cruises, and arrives at rest if there is time to brake; if not, it is at the target at the catch time while still braking (`ArrivalTrajectory`). |
 | uncertainty-aware (`ReplanPlanner`) | Same schedule, but each re-plan is a scenario-based contingency decision. It draws 64 possible ball positions at the catch time from the belief and solves each one's catch pose. Candidate targets: the mean's pose, the center of each group of scenarios (an outcome, or a side of a blocking pillar), a pose covering all of them, and waiting. Each candidate is scored by the probability weight of scenarios it can still catch: a scenario becomes distinguishable when the shrinking belief spread no longer covers its distance from where the arm is aiming (big corrections are known early, small ones late), and is caught if the arm, heading for the candidate until then, can still reach its catch pose in time. Waiting always gives up at least one re-plan cycle. |
 
 `MeanPlanner` (plan once at `t_plan`) is still in `catcher/planning.py` but no longer compared.
@@ -107,35 +128,67 @@ uv run python scripts/compare_planners.py --stage 2 --n 60    # oracle vs mean-o
 uv run python scripts/run_catch.py --stage 2 --seed 3 --planner uncertainty-aware   # GIF of one belief-based catch
 ```
 
-Two predictors stand in for the trajectory model:
+#### Simulated predictions
+
+`ParticlePredictor` estimates the ball's state from what the model would see and simulates
+96 possible balls through the room:
+
+- **Noisy observations.** Positions are observed with 5 mm noise (`--obs-noise`), and the
+  state is a least-squares parabola fit to them (the plan's E5 baseline). Half a second
+  ahead, the per-axis std is 2.7 cm after 0.1 s of watching and 0.37 cm after 0.5 s.
+  Successive predictions move by fresh noise, as a tracker's do.
+- **One 3.5 s window.** History and future share it, as in the model (`--window`; 0 for
+  no limit). The predictor uses all the history there is (at most `--history` seconds if
+  given) and predicts the rest of the window ahead. A throw is 3 s, so by default nothing
+  is cut off.
+- **Bounces and gaps in view.** Just after a bounce, or when the ball reappears, there are
+  too few new observations to fit, so they are combined with the previous prediction
+  carried forward. The prediction sharpens over the next ~0.15 s rather than at once.
+- **Unknown board materials.** The model's input is the room's point cloud, with no
+  materials. Fixed surfaces (floor, walls, ceiling, pillar) are the same in every room and
+  are known to ±0.05. A board's restitution and friction are drawn from everything a board
+  can be (stage 2: plywood, rubber or foam; later stages: 0.3–0.95 and 0.05–0.4).
+  `--material-input` gives the predictor the boards' materials.
+- **Waiting for the catch zone.** With a small window the catch zone may not be in view
+  yet; the planner then waits until it is.
 
 | Predictor | What it is |
 |---|---|
-| `SyntheticPredictor` (`--predictor gaussian`) | One Gaussian: std 5 mm + 6 cm per second of horizon + 3 cm per bounce ahead. |
-| `ParticlePredictor` (`--predictor particle`) | 96 simulated balls from a noisy estimate of the ball's state at its last sighting (5 mm, 6 cm/s), each with slightly perturbed bounce materials. It can split into several outcomes (e.g. the ball clips a pillar edge or misses it); `ParticleBelief.modes` groups particles by the surfaces they bounce off. Planners use the most likely outcome's path, not the overall mean, which can lie between outcomes. |
+| `SyntheticPredictor` (`--predictor gaussian`) | What the model's output head can express: the mean and per-axis std of the particles at each step, never below the head's 2.7 mm floor. Where the outcomes split (e.g. the ball clips a pillar edge or misses it) the mean lies between them. |
+| `ParticlePredictor` (`--predictor particle`) | The particles themselves. `ParticleBelief.modes` groups them by the surfaces they bounce off, and planners use the most likely outcome's path, not the overall mean. This is more than the model can output today. |
+
+The truth falls inside the Gaussian's 90% region at the catch time for 91%, 88% and 82% of
+throws in stages 1, 2 and 3 (240 throws each, predicted at 0.1 s).
 
 `--pillar` adds a concrete pillar 0.75–1.4 m in front of the robot. `--occlusion` stops the
-belief from sharpening while the pillar or a board hides the ball from a camera behind the robot.
+ball being observed while the pillar or a board hides it from a camera behind the robot.
 Every planner re-chooses the catch time if the predicted ball leaves the catch zone at that
 time or moves 20 cm from where it was aimed.
 
-Results (60 throws, balls caught and kept in the cup):
+Results (60 throws, balls caught and kept in the cup; predictor with the model's 3.5 s
+window unless a row says otherwise):
 
 | Setup | oracle | mean-only | uncertainty-aware |
 |---|---|---|---|
-| Stage 2, gaussian | 44 | 28 | 29 |
-| Stage 2 + pillar, gaussian | 49 | 31 | 34 |
-| Stage 2 + pillar, particle | 49 | 40 | 40 |
-| Stage 2 + pillar + occlusion, particle | 49 | 40 | 40 |
-| Stage 3 + pillar + occlusion, particle | 40 | 33 | 32 |
+| Stage 2, gaussian | 44 | 34 | 33 |
+| Stage 2 + pillar, gaussian | 49 | 34 | 35 |
+| Stage 2 + pillar, particle | 49 | 39 | 39 |
+| Stage 2 + pillar + occlusion, particle | 49 | 36 | 36 |
+| Stage 3 + pillar + occlusion, particle | 40 | 28 | 29 |
+| Stage 3 + pillar + occlusion, gaussian | 40 | 25 | 26 |
+| Stage 2, gaussian, `--window 1 --history 0.5` | 44 | 21 | 20 |
+| Stage 2 + pillar, gaussian, `--window 1 --history 0.5` | 49 | 31 | 32 |
+| Stage 2, gaussian, `--material-input` | 44 | 31 | 30 |
 
-- Re-planning is what matters most. Using the uncertainty adds a little with the Gaussian
-  belief (+1, +3) and ties or loses one with the particle belief. It steers toward the
-  mean's pose in 86–92% of re-plans; the rest are mostly "cover".
-- Occlusion costs nothing here: when the pillar hides the ball it is mostly before the
-  bounce, while the belief is wide anyway.
-- The particle and Gaussian rows aren't a planner comparison: the particle predictor knows
-  the room exactly and is sharper after the bounce, which is why every planner does better with it.
+- Using the uncertainty changes little: within one catch of mean-only in every row. The
+  planner steers toward the mean's pose in 88–93% of re-plans; the rest are mostly "cover".
+- The window matters most. With 1 s shared between history and future (the plan's total),
+  stage 2 without a pillar drops from 34 catches to 21: late in the throw the arm sees only
+  half a second ahead. With that second fixed at 0.5 s back and 0.5 s ahead from the start,
+  as the plan had it, it was 12.
+- The single Gaussian costs about 3 catches against the particles in stage 3 (25–26 against 28–29).
+- Occlusion costs 3 catches in stage 2 with the pillar.
+- Knowing the board materials did not help in this sample (31 against 34).
 - The arm never touches the room in any of these runs.
 
 ### Blocking pillar: going left or right
@@ -153,22 +206,23 @@ tucked pose.
 
 Results (stage 1 rooms + blocking pillar, particle belief, 40 throws):
 
-| Velocity error of the estimate | oracle | mean-only | uncertainty-aware |
+| Observation noise | oracle | mean-only | uncertainty-aware |
 |---|---|---|---|
-| 0.06 m/s | 37 | 26 | 26 |
-| 0.15 m/s | 37 | 23 | 20 |
-| 0.3 m/s | 37 | 9 | 9 |
+| 5 mm | 37 | 32 | 32 |
+| 12.5 mm | 37 | 29 | 29 |
+| 25 mm | 37 | 30 | 29 |
 
 The commitment is forced immediately: reaching a side takes about as long as the lob is in the
 air, so there is no slack to wait for information. Committing to the more likely side at once
 is then the best policy, and that is what mean-only does; the uncertainty-aware planner mostly
-agrees (it picks the mean's pose in 82–92% of re-plans and almost never waits). Its options
+agrees (it picks the mean's pose in 97–98% of re-plans and never waits). Its options
 could pay off where there is slack, e.g. with faster time-scaling of the moves (they are
-rest-to-rest cubics today).
+rest-to-rest cubics today). The lobs don't bounce and are watched for 1.5 s or more, so the
+prediction ends up sharp even with noisy observations.
 
 `docs/pillar_catch.html` (open it in a browser) shows four catches with these results: a bounce
 off the front pillar, reaching around the blocking pillar on the left and on the right, and a
-three-bounce throw.
+three-bounce throw. Its clips were recorded with an earlier version of the simulated predictions.
 
 Catches are always scored against the true ball. `run_catch(planner=...)` takes any
 `(kin, throw, cone_deg) -> (catch index, joint reference)` callable.

@@ -76,7 +76,7 @@ code { font-family: var(--mono); font-size: .85em; }
       <figcaption><b>Three bounces</b><span class="meta">Uncertainty-aware · stage 3 + pillar + occlusion · seed 4</span>Off the pillar at 0.35 s, the back wall at 1.02 s and the floor at 1.16 s, then caught at 1.74 s, 1.2 cm off.</figcaption>
     </figure>
   </section>
-  <p>The orange line is the ball's true path. The ball is a simulated MuJoCo body near the arm, and a catch counts only if it stays in the cup.</p>
+  <p>The orange line is the ball's true path. The ball is a simulated MuJoCo body near the arm, and a catch counts only if it stays in the cup. The clips were recorded with an earlier version of the simulated prediction; the same four throws are still caught with the current one, within 3 cm of these catch times and 2 cm of the cup center.</p>
   <section class="pair">
     <div><b>Two planners</b><p>Both re-plan every 50 ms on the latest prediction of where the ball will be, starting each move from the arm's current position and speed. Mean-only steers toward the most likely catch; uncertainty-aware weighs sampled scenarios first, as described below.</p></div>
     <div><b>What's simulated</b><p>The arm, its torque limits, and the ball near the arm are MuJoCo physics. With occlusion on, the prediction can't sharpen while the pillar hides the ball from the camera.</p></div>
@@ -86,17 +86,17 @@ code { font-family: var(--mono); font-size: .85em; }
     <div class="tbl"><table>
       <thead><tr><th>Setup</th><th>Prediction</th><th>Oracle</th><th>Mean-only</th><th>Uncertainty-aware</th></tr></thead>
       <tbody>
-        <tr><td>Stage 2, no pillar (60 throws)</td><td>Gaussian</td><td>44</td><td>28</td><td>29</td></tr>
-        <tr><td>Stage 2 + pillar (60)</td><td>Gaussian</td><td>49</td><td>31</td><td>34</td></tr>
-        <tr><td>Stage 2 + pillar (60)</td><td>Particle</td><td>49</td><td>40</td><td>40</td></tr>
-        <tr><td>Stage 2 + pillar + occlusion (60)</td><td>Particle</td><td>49</td><td>40</td><td>40</td></tr>
-        <tr><td>Stage 3 + pillar + occlusion (60)</td><td>Particle</td><td>40</td><td>33</td><td>32</td></tr>
-        <tr><td>Pillar blocking the arm (40)</td><td>Particle, velocity error 0.06 m/s</td><td>37</td><td>26</td><td>26</td></tr>
-        <tr><td>Pillar blocking the arm (40)</td><td>Particle, 0.15 m/s</td><td>37</td><td>23</td><td>20</td></tr>
-        <tr><td>Pillar blocking the arm (40)</td><td>Particle, 0.3 m/s</td><td>37</td><td>9</td><td>9</td></tr>
+        <tr><td>Stage 2, no pillar (60 throws)</td><td>Gaussian</td><td>44</td><td>34</td><td>33</td></tr>
+        <tr><td>Stage 2 + pillar (60)</td><td>Gaussian</td><td>49</td><td>34</td><td>35</td></tr>
+        <tr><td>Stage 2 + pillar (60)</td><td>Particle</td><td>49</td><td>39</td><td>39</td></tr>
+        <tr><td>Stage 2 + pillar + occlusion (60)</td><td>Particle</td><td>49</td><td>36</td><td>36</td></tr>
+        <tr><td>Stage 3 + pillar + occlusion (60)</td><td>Particle</td><td>40</td><td>28</td><td>29</td></tr>
+        <tr><td>Pillar blocking the arm (40)</td><td>Particle, observation noise 5 mm</td><td>37</td><td>32</td><td>32</td></tr>
+        <tr><td>Pillar blocking the arm (40)</td><td>Particle, 12.5 mm</td><td>37</td><td>29</td><td>29</td></tr>
+        <tr><td>Pillar blocking the arm (40)</td><td>Particle, 25 mm</td><td>37</td><td>30</td><td>29</td></tr>
       </tbody>
     </table></div>
-    <p style="margin-top:10px">A catch means the ball stays in the cup. The oracle plans on the true ball path and marks the ceiling for this arm. The Gaussian prediction is one bell curve that widens with time and bounces; the particle prediction simulates 96 possible balls and can split into several outcomes. They aren't comparable with each other: the particle one knows the room exactly. In the blocking rows the pillar stands straight ahead inside the arm's reach: reaching around it to either side takes about 2 s and switching sides about 3.9 s, so the arm has to commit to a side early.</p>
+    <p style="margin-top:10px">A catch means the ball stays in the cup. The oracle plans on the true ball path and marks the ceiling for this arm. Both predictions come from one simulated tracker standing in for the trajectory model: it sees the ball's position to 5 mm, has a 3.5 s window to share between looking back and looking ahead, and doesn't know what the boards are made of. The particle prediction keeps its 96 possible balls and can split into several outcomes; the Gaussian one reduces them to one bell curve per moment, as the model's output does. In the blocking rows the pillar stands straight ahead inside the arm's reach: reaching around it to either side takes about 2 s and switching sides about 3.9 s, so the arm has to commit to a side early.</p>
   </section>
   <section class="explain">
     <h2>What the uncertainty-aware planner does</h2>
@@ -120,8 +120,8 @@ code { font-family: var(--mono); font-size: .85em; }
     <div>
       <h3>Result</h3>
       <ul>
-        <li>It ties mean-only overall: 230 catches each across eight setups, with gains up to 3 and losses up to 3.</li>
-        <li>It picks the predicted path's pose in 82&ndash;92% of re-plans. With moves taking about as long as the ball is in the air, there is almost no time to wait for information, so committing to the likeliest outcome is usually right.</li>
+        <li>It ties mean-only overall: 262 catches each across eight setups, never more than one apart.</li>
+        <li>It picks the predicted path's pose in 88&ndash;98% of re-plans. With moves taking about as long as the ball is in the air, there is almost no time to wait for information, so committing to the likeliest outcome is usually right.</li>
         <li>It should matter more once the arm has spare time, for example with moves that blend through waypoints instead of stopping at each one.</li>
       </ul>
     </div>

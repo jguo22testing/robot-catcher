@@ -365,15 +365,16 @@ def plan_ik_catch(kin: Kinematics, throw: Throw, cone_half_angle_deg: float,
     falls back out of it. Returns (index, joint trajectory).
 
     By default it plans on the ground truth (the oracle). With a `belief` (see
-    catcher.belief) it aims at the belief's planning path (`plan_mean`) instead.
-    The motion starts from rest at q_start (default: the ready pose) at time t_start; the
+    catcher.belief) it aims at the belief's planning path (`plan_mean`) instead, up to the
+    last time the belief predicts (`t_end`). The motion starts from rest at q_start (default: the ready pose) at time t_start; the
     returned trajectory runs on time relative to t_start.
     """
     q_start = kin.q_ready if q_start is None else q_start
     pos, vel = (throw.pos, throw.vel) if belief is None else (belief.plan_mean, belief.plan_vel)
     best = None
     descending = vel[:, 2] < -min_descent * np.linalg.norm(vel, axis=1)
-    candidates = np.flatnonzero(in_catch_zone(pos) & descending & (throw.times > t_start))[::stride][:max_candidates]
+    predicted = throw.times <= (np.inf if belief is None else belief.t_end)
+    candidates = np.flatnonzero(in_catch_zone(pos) & descending & (throw.times > t_start) & predicted)[::stride][:max_candidates]
     # Cheap pass from the start pose first; random restarts only if nothing was reachable.
     for restarts in (0, 8):
         for k in candidates[::1 if restarts == 0 else 3]:

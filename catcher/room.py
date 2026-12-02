@@ -35,6 +35,9 @@ MATERIALS = {
 }
 
 
+NAMED_BOARD_MATERIALS = ("plywood", "rubber", "foam")  # what a stage 2 board is made of, picked at random
+
+
 @dataclass
 class Panel:
     """A two-sided rectangle centered at `center` spanning +/- half_extents along (u, v)."""
@@ -144,7 +147,7 @@ def random_board(rng: np.random.Generator, room: Room, name: str,
     u = np.cross(up, normal)
     half = (rng.uniform(0.4, 0.9), rng.uniform(0.3, 0.7))
     if material is None:
-        material = MATERIALS[rng.choice(["plywood", "rubber", "foam"])]
+        material = MATERIALS[rng.choice(list(NAMED_BOARD_MATERIALS))]
     if random_restitution:
         material = Material(material.name, restitution=float(rng.uniform(0.3, 0.95)),
                             friction=float(rng.uniform(0.05, 0.4)), rgba=material.rgba)

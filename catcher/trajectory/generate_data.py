@@ -1,8 +1,13 @@
-"""Stage 1 data: no-bounce parabolic throws in random rooms (trajectory_model_plan.md section 2).
+"""Training data for the trajectory model.
 
-Every throw goes through the event-driven simulator, which finds surface crossings exactly.
-That catches a ball clipping a corner between two 10 ms samples, which checking the
-samples alone would miss.
+Stage 1 (`generate_stage1`): no-bounce parabolic throws in random rooms
+(trajectory_model_plan.md section 2), 1 s long. Every throw goes through the event-driven
+simulator, which finds surface crossings exactly. That catches a ball clipping a corner
+between two 10 ms samples, which checking the samples alone would miss.
+
+Bounce data (`generate_bounce_data`): the rooms and throws of a catching stage
+(catcher.room.make_room, catcher.throws.sample_throw), 3 s long, in the same file layout.
+These are the only trajectories long enough to fill the far end of the model's window.
 """
 
 from __future__ import annotations
@@ -14,7 +19,8 @@ from pathlib import Path
 import numpy as np
 
 from catcher.ball_sim import simulate
-from catcher.room import MATERIALS, Panel, Room, box_room
+from catcher.room import MATERIALS, Panel, Room, box_room, make_room
+from catcher.throws import STAGE_BOUNCES, sample_throw
 
 from .config import TrajectoryConfig
 
@@ -105,8 +111,8 @@ def _inside_obstacle(room: StageRoom, p: np.ndarray) -> bool:
 
 def sample_throws(stage_room: StageRoom, n: int, rng: np.random.Generator, cfg: TrajectoryConfig) -> tuple[dict, float]:
     """Section 2.2, by rejection. Returns n throws in the robot base frame and the acceptance rate."""
-    times = cfg.dt * np.arange(cfg.window_steps)
-    t_end = cfg.window_steps * cfg.dt
+    times = cfg.dt * np.arange(cfg.clip_steps)
+    t_end = cfg.clip_steps * cfg.dt
     w, d, h = stage_room.width, stage_room.depth, stage_room.height
     clearance = cfg.ball_radius + CLEARANCE_MARGIN
     low = [-w / 2 + 0.5, -d / 2 + 0.5, 0.5]
@@ -202,14 +208,102 @@ def generate_stage1(out_dir: Path, cfg: TrajectoryConfig, seed: int = 0, log=pri
         raise RuntimeError(f"parabola check failed: max residual {residuals.max()} m")
     data = {key: np.concatenate(columns[key]) for key in ("p0", "v0", "room_id", "split")}
     np.savez_compressed(out_dir / "trajectories.npz", positions=positions.astype(np.float32),
-                        times=cfg.dt * np.arange(cfg.window_steps), split_names=np.array(split_names), **data)
+                        times=cfg.dt * np.arange(cfg.clip_steps), split_names=np.array(split_names), **data)
     manifest = {
         "seed": seed,
         "throws": {name: int((data["split"] == i).sum()) for i, name in enumerate(split_names)},
         "acceptance_mean": float(np.mean(acceptance)),
         "acceptance_lowest_room": float(np.min(acceptance)),
         "max_parabola_residual_m": float(residuals.max()),
-        "steps": cfg.window_steps,
+        "steps": cfg.clip_steps,
+        "dt": cfg.dt,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1))
+    return manifest
+
+
+# Split name -> (number of rooms, throws per room). val_throws reuses the train rooms.
+BOUNCE_SPLITS = {"train": (200, 50), "val_throws": (200, 5), "test_rooms": (20, 25), "overfit": (1, 32)}
+
+
+def _room_with_throws(stage: int, n: int, rng: np.random.Generator, pillar: str | None, t_end: float):
+    """A stage room and n throws in it that reach the catch zone after the stage's number of
+    bounces. Rooms where such throws are too rare are skipped."""
+    low, high = STAGE_BOUNCES[stage]
+    while True:
+        room = make_room(stage, rng, pillar)
+        try:
+            return room, [sample_throw(room, rng, low, high, t_end=t_end, max_tries=2000) for _ in range(n)]
+        except RuntimeError:
+            continue
+
+
+def generate_bounce_data(out_dir: Path, cfg: TrajectoryConfig, stage: int = 2, seed: int = 0,
+                         pillar: str | None = None, splits: dict[str, tuple[int, int]] = BOUNCE_SPLITS,
+                         t_end: float = 3.0, log=print) -> dict:
+    """Write throws with bounces in the layout of generate_stage1, so load_split and training
+    read them unchanged: one file per room, plus trajectories.npz with a split label per throw.
+
+    The rooms and throws are a catching stage's (2: one board; 3: 1-3 boards with random
+    materials; 4: random room size and 2-4 boards; 1: a plain room, where the ball only bounces
+    after passing the robot), each t_end seconds long. `pillar` ("front" or "blocking") adds one.
+    Room files also hold `panels` (P, 13), which include each surface's restitution and friction.
+    """
+    rng = np.random.default_rng(seed)
+    (out_dir / "rooms").mkdir(parents=True, exist_ok=True)
+    split_names = list(splits)
+    columns: dict[str, list] = {key: [] for key in ("positions", "p0", "v0", "room_id", "split", "catch_index",
+                                                    "bounces_before_catch")}
+    room_id = 0
+
+    def add_room(parts: list[tuple[str, int]]):
+        """One new room with throws for each (split, count) in parts."""
+        nonlocal room_id
+        room, throws = _room_with_throws(stage, sum(n for _, n in parts), rng, pillar, t_end)
+        points, normals = sample_cloud(room, cfg.n_points, rng)
+        center = (room.lo + room.hi) / 2
+        np.savez_compressed(out_dir / "rooms" / f"room_{room_id:04d}.npz", room_id=room_id,
+                            points=points.astype(np.float32), normals=normals.astype(np.float32),
+                            width=room.hi[0] - room.lo[0], depth=room.hi[1] - room.lo[1], height=room.hi[2],
+                            yaw=0.0, base=-center[:2], panels=room.panel_array()[0])
+        start = 0
+        for split, n in parts:
+            chosen = throws[start:start + n]
+            start += n
+            columns["positions"].append(np.stack([t.pos for t in chosen]))
+            columns["p0"].append(np.stack([t.p0 for t in chosen]))
+            columns["v0"].append(np.stack([t.v0 for t in chosen]))
+            columns["catch_index"].append(np.array([t.catch_index for t in chosen]))
+            columns["bounces_before_catch"].append(np.array([t.bounces_before_catch for t in chosen]))
+            columns["room_id"].append(np.full(n, room_id))
+            columns["split"].append(np.full(n, split_names.index(split)))
+        room_id += 1
+
+    train_rooms, train_throws = splits["train"]
+    val_throws = splits["val_throws"][1]
+    for i in range(train_rooms):
+        add_room([("train", train_throws), ("val_throws", val_throws)])
+        if (i + 1) % 50 == 0 or i + 1 == train_rooms:
+            log(f"train + val_throws: {i + 1}/{train_rooms} rooms")
+    for split in ("test_rooms", "overfit"):
+        for _ in range(splits[split][0]):
+            add_room([(split, splits[split][1])])
+        log(f"{split}: {splits[split][0]} rooms x {splits[split][1]} throws")
+
+    data = {key: np.concatenate(values) for key, values in columns.items()}
+    positions = data.pop("positions").astype(np.float32)
+    steps = positions.shape[1]
+    np.savez_compressed(out_dir / "trajectories.npz", positions=positions, times=cfg.dt * np.arange(steps),
+                        split_names=np.array(split_names), **data)
+    bounces = np.bincount(data["bounces_before_catch"])
+    manifest = {
+        "stage": stage,
+        "pillar": pillar,
+        "seed": seed,
+        "throws": {name: int((data["split"] == i).sum()) for i, name in enumerate(split_names)},
+        "rooms": room_id,
+        "bounces_before_catch": {str(i): int(c) for i, c in enumerate(bounces) if c},
+        "steps": steps,
         "dt": cfg.dt,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1))

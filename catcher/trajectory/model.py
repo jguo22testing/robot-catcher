@@ -133,7 +133,8 @@ class TrajectoryModel(nn.Module):
         self.wall_encoder = WallEncoder(cfg)
         self.chunk_mlp = nn.Sequential(nn.Linear(cfg.token_input_dim, cfg.d_model), nn.GELU(),
                                        nn.Linear(cfg.d_model, cfg.d_model))
-        self.slot_embedding = nn.Embedding(cfg.num_tokens, cfg.d_model)
+        # One vector per distance, in chunks, from the newest observed chunk: -(S - 1) .. S - 1.
+        self.offset_embedding = nn.Embedding(2 * cfg.num_tokens - 1, cfg.d_model)
         self.blocks = nn.ModuleList(DecoderBlock(cfg) for _ in range(cfg.decoder_layers))
         self.norm = nn.LayerNorm(cfg.d_model)
         self.head = nn.Linear(cfg.d_model, 6 * cfg.chunk_len)
@@ -149,11 +150,14 @@ class TrajectoryModel(nn.Module):
         """Wall tokens (R, M, d). Cache these per room at inference time."""
         return self.wall_encoder(patches, centers)
 
-    def _embed_chunks(self, chunks: torch.Tensor, time_offsets: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def _embed_chunks(self, chunks: torch.Tensor, time_offsets: torch.Tensor, mask: torch.Tensor,
+                      n_history: torch.Tensor) -> torch.Tensor:
         first = chunks[:, :, :1]
         features = torch.cat([(chunks - first).flatten(2), first[:, :, 0], time_offsets[:, :, None]], dim=-1)
-        slots = torch.arange(chunks.shape[1], device=chunks.device)
-        tokens = self.chunk_mlp(features) + self.slot_embedding(slots)
+        # Positions are counted from "now", not from the start of the sequence: the same vector marks
+        # "two chunks ahead" whether the window holds one history chunk or thirty.
+        rel = torch.arange(chunks.shape[1], device=chunks.device)[None] - (n_history[:, None] - 1)
+        tokens = self.chunk_mlp(features) + self.offset_embedding(rel + self.cfg.num_tokens - 1)
         return tokens * mask[:, :, None]
 
     def _ballistic_offset(self, chunks: torch.Tensor, p_now: torch.Tensor) -> torch.Tensor:
@@ -167,18 +171,19 @@ class TrajectoryModel(nn.Module):
         return future - p_now[:, None, None]
 
     def forward(self, chunks: torch.Tensor, time_offsets: torch.Tensor, mask: torch.Tensor, walls: torch.Tensor,
-                p_now: torch.Tensor | None = None) -> Prediction:
-        """Predict each slot's next chunk.
+                n_history: torch.Tensor, p_now: torch.Tensor | None = None) -> Prediction:
+        """Predict the chunk after each token.
 
-        chunks (B, S, C, 3), time_offsets (B, S), mask (B, S), walls (B, M, d).
-        p_now (B, 3) is only needed when cfg.physics_residual is on.
+        chunks (B, S, C, 3), time_offsets (B, S), mask (B, S), walls (B, M, d). n_history (B,)
+        says how many of each window's tokens are history; S may be any length up to
+        cfg.num_tokens. p_now (B, 3) is only needed when cfg.physics_residual is on.
         """
         S = chunks.shape[1]
         # Valid tokens attend to themselves and earlier valid tokens. Every token keeps
         # itself in view so padded rows aren't empty, which would give NaNs.
         self_mask = self.causal[:S, :S][None, None] & mask[:, None, None, :]
         self_mask = self_mask | torch.eye(S, dtype=torch.bool, device=mask.device)[None, None]
-        x = self._embed_chunks(chunks, time_offsets, mask)
+        x = self._embed_chunks(chunks, time_offsets, mask, n_history)
         for block in self.blocks:
             x = block(x, walls, self_mask)
         out = self.head(self.norm(x)).view(chunks.shape[0], S, self.cfg.chunk_len, 6)

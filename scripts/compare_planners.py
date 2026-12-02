@@ -9,10 +9,14 @@ uncertainty-aware: re-plans every 50 ms, scoring candidate targets (the mean's p
             scenarios drawn from the belief, with when each scenario becomes distinguishable.
             ReplanPlanner.
 
-Beliefs: --predictor gaussian (SyntheticPredictor: one Gaussian, std growing with horizon and
-bounces) or particle (ParticlePredictor: simulated particles, can split into several modes).
---pillar adds a pillar in front of the robot; --occlusion stops the belief from sharpening
-while the pillar or a board hides the ball from the camera.
+Beliefs come from a simulated stand-in for the trajectory model (catcher.belief): it sees
+noisy ball positions (--obs-noise) and not what the boards are made of (unless
+--material-input). --predictor gaussian reduces its prediction to one Gaussian per step, as
+the model's output head does; particle keeps the simulated particles, which can split into
+several outcomes. --window is its budget for history and future together (default: the
+model's 3.5 s): it uses the history there is (at most --history) and predicts the rest ahead.
+--pillar adds a pillar in front of the robot; --occlusion stops the ball being observed while
+the pillar or a board hides it from the camera.
 
 A catch counts if the simulated ball is still in the cup at the end ("caught"); "geometric"
 is the older check (cup within tolerance of the true ball at the catch time, no contact).
@@ -23,8 +27,9 @@ from collections import defaultdict
 
 import numpy as np
 
+from catcher.belief import MODEL_WINDOW
 from catcher.mujoco_scene import build_model, ready_pose_clear, run_catch
-from catcher.planning import ReplanPlanner, particle_predictor_for, synthetic_predictor_for
+from catcher.planning import ReplanPlanner, board_materials_for, particle_predictor_for, synthetic_predictor_for
 from catcher.throws import sample_stage_throw
 
 
@@ -36,23 +41,24 @@ def main():
     ap.add_argument("--predictor", choices=["gaussian", "particle"], default="gaussian")
     ap.add_argument("--pillar", choices=["front", "blocking"], default=None,
                     help="front: pillar 0.75-1.4 m out; blocking: straight ahead, the arm must go left or right of it")
-    ap.add_argument("--occlusion", action="store_true", help="the belief only sharpens while the ball is visible")
-    ap.add_argument("--sigma0", type=float, default=0.005, help="gaussian: belief std at zero horizon (m)")
-    ap.add_argument("--growth", type=float, default=0.06, help="gaussian: belief std growth per second of horizon (m/s)")
-    ap.add_argument("--bounce-sigma", type=float, default=0.03, help="gaussian: extra belief std per bounce ahead (m)")
-    ap.add_argument("--sigma-v", type=float, default=0.06,
-                    help="particle: velocity error of the state estimate (m/s); larger = less certain")
+    ap.add_argument("--occlusion", action="store_true", help="the ball is only observed while the camera can see it")
+    ap.add_argument("--obs-noise", type=float, default=0.005, help="std of the observed ball positions (m)")
+    ap.add_argument("--material-input", action="store_true", help="the predictor knows what the boards are made of")
+    ap.add_argument("--window", type=float, default=MODEL_WINDOW,
+                    help="seconds of history and future together (default: the trajectory model's); 0 for no limit")
+    ap.add_argument("--history", type=float, default=None,
+                    help="use at most this many seconds of history (default: all the window allows)")
     ap.add_argument("--t-plan", type=float, default=0.1, help="seconds of ball observed before planning")
     args = ap.parse_args()
 
-    if args.predictor == "gaussian":
-        predictor_for = synthetic_predictor_for(args.seed, args.occlusion, sigma0=args.sigma0, growth=args.growth,
-                                                bounce_sigma=args.bounce_sigma)
-        belief = (f"gaussian belief, std = {args.sigma0} + {args.growth} m/s * horizon"
-                  f" + {args.bounce_sigma} m/bounce")
-    else:
-        predictor_for = particle_predictor_for(args.seed, args.occlusion, sigma_v=args.sigma_v)
-        belief = f"particle belief (velocity error {args.sigma_v} m/s)"
+    factory = synthetic_predictor_for if args.predictor == "gaussian" else particle_predictor_for
+    predictor_for = factory(args.seed, args.occlusion, obs_noise=args.obs_noise, material_input=args.material_input,
+                            board_materials=board_materials_for(args.stage), window=args.window or None,
+                            history=args.history)
+    belief = (f"{args.predictor} belief (observation noise {1000 * args.obs_noise:g} mm, "
+              f"board materials {'known' if args.material_input else 'unknown'}, "
+              f"window {f'{args.window:g} s' if args.window else 'unlimited'}"
+              + (f", history at most {args.history:g} s" if args.history else "") + ")")
     planners = {"oracle": None,
                 "mean-only": ReplanPlanner(predictor_for, args.t_plan, use_uncertainty=False),
                 "uncertainty-aware": ReplanPlanner(predictor_for, args.t_plan)}

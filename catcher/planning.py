@@ -17,31 +17,77 @@ from typing import Callable
 
 import numpy as np
 
-from .belief import GaussianBelief, ParticleBelief, ParticlePredictor, SyntheticPredictor
+from .belief import MODEL_MIN_STD, GaussianBelief, ParticleBelief, ParticlePredictor, SyntheticPredictor
 from .mujoco_scene import VELOCITY_LIMITS, CubicTrajectory, Kinematics, plan_ik_catch, solve_catch_ik
+from .room import MATERIALS, NAMED_BOARD_MATERIALS
 from .throws import Throw, in_catch_zone
 from .visibility import visible
 
 Predictor = Callable[[float], GaussianBelief | ParticleBelief]
 
 
+RAMP = 0.1  # seconds a joint takes to speed up to, or brake from, its cruise speed
+
+
 @dataclass
-class HermiteTrajectory:
-    """Joint-space cubic from (q0, v0) to (q1, 0) over T seconds; holds q1 afterwards."""
+class ArrivalTrajectory:
+    """Joint-space move from (q0, v0) that is at q1 at time T, at rest if there is time to
+    brake and still moving if there is not.
+
+    Each joint changes speed linearly from v0 to a cruise speed over the first `ramp`
+    seconds, cruises, and brakes linearly. With time to spare the braking is finished at T
+    (arrival at rest). With less, the braking starts later and the arm passes through q1
+    while it is still slowing down, stopping up to `ramp` seconds later a little beyond q1.
+    With none (even cruising at the velocity limits all the way does not get there by T),
+    T is pushed back to the earliest time that does.
+
+    A move shorter than 2 * ramp splits its time between speeding up and braking.
+    lo and hi, if given, are joint limits the motion past q1 is clipped to.
+    """
 
     q0: np.ndarray
     v0: np.ndarray
     q1: np.ndarray
     T: float
+    ramp: float = RAMP
+    lo: np.ndarray | None = None
+    hi: np.ndarray | None = None
+
+    def __post_init__(self):
+        T = max(self.T, 0.02)
+        for _ in range(8):  # a T that is pushed back can lengthen the speed-up, which pushes it back a little more
+            up = min(self.ramp, T / 2)  # time spent changing speed from v0 to the cruise speed
+            travel = self.q1 - self.q0 - self.v0 * up / 2  # what is left for the cruise speed to cover
+            at_limit = float(np.max(np.abs(travel) / VELOCITY_LIMITS))  # cruise time at the velocity limits
+            spare = T - up / 2 - at_limit
+            if spare >= 0:
+                break
+            T, spare = at_limit + up / 2, 0.0
+        brake = min(self.ramp, T - up)  # time a full stop from the cruise speed takes
+        before = min(np.sqrt(2 * brake * spare), brake)  # the part of the braking done by T
+        self.T, self.up, self.brake, self.before = T, up, brake, before
+        self.at_rest = before >= brake - 1e-9
+        self.vc = travel / (T - up / 2 - before**2 / (2 * brake))
+        self.T_stop = T + brake - before  # when the arm is at rest
+        self._q_up = self.q0 + (self.v0 + self.vc) / 2 * up
+        self._q_brake = self._q_up + self.vc * (T - before - up)
 
     def __call__(self, t: float):
-        if t >= self.T:
-            return self.q1, np.zeros_like(self.q1), np.zeros_like(self.q1)
-        s, T = max(t, 0.0) / self.T, self.T
-        dq, m = self.q1 - self.q0, self.v0 * T
-        q = self.q0 + m * (s**3 - 2 * s**2 + s) + dq * (3 * s**2 - 2 * s**3)
-        v = (m * (3 * s**2 - 4 * s + 1) + dq * (6 * s - 6 * s**2)) / T
-        a = (m * (6 * s - 4) + dq * (6 - 12 * s)) / T**2
+        t = max(t, 0.0)
+        t_brake = self.T - self.before
+        if t < self.up:
+            a = (self.vc - self.v0) / self.up
+            q, v = self.q0 + self.v0 * t + a * t**2 / 2, self.v0 + a * t
+        elif t < t_brake:
+            q, v, a = self._q_up + self.vc * (t - self.up), self.vc, np.zeros_like(self.vc)
+        else:
+            s = min(t, self.T_stop) - t_brake
+            a = -self.vc / self.brake
+            q, v = self._q_brake + self.vc * s + a * s**2 / 2, self.vc + a * s
+            if t >= self.T_stop:
+                v, a = np.zeros_like(v), np.zeros_like(a)
+        if self.lo is not None:
+            q = np.clip(q, self.lo, self.hi)
         return q, v, a
 
 
@@ -61,11 +107,6 @@ class SegmentedReference:
             return q0, np.zeros_like(q0), np.zeros_like(q0)
         t0, traj = started[-1]
         return traj(t - t0)
-
-
-def min_move_time(q0: np.ndarray, q1: np.ndarray) -> float:
-    """Fastest rest-to-rest cubic between two configurations (CubicTrajectory's duration)."""
-    return CubicTrajectory(q0, q1).T
 
 
 @dataclass
@@ -91,8 +132,10 @@ class ReplanLog:
 
 
 def _move_time(a: np.ndarray, b: np.ndarray) -> float:
-    """Rest-to-rest joint-space move time (as CubicTrajectory, without its 50 ms floor)."""
-    return 1.5 * float(np.max(np.abs(b - a) / VELOCITY_LIMITS))
+    """Shortest time in which an arm at rest at a can be at b, still moving
+    (ArrivalTrajectory's earliest T)."""
+    at_limit = float(np.max(np.abs(b - a) / VELOCITY_LIMITS))
+    return at_limit + RAMP / 2 if at_limit >= 1.5 * RAMP else 4 * at_limit / 3
 
 
 @dataclass
@@ -104,9 +147,11 @@ class ReplanPlanner:
        path out of the catch zone at t_c, or more than `reselect_dist` from where it was
        aimed; then t_c is chosen again from the arm's current reference.
     2. Every replan_dt until t_c - final_lead, choose a target pose on the current belief
-       and steer there with a cubic that starts from the reference's current position and
-       velocity and arrives at rest at t_c - arrive_lead (or as soon as the velocity limits
-       allow). Blocked moves follow Kinematics.route's waypoints.
+       and steer there with an ArrivalTrajectory that starts from the reference's current
+       position and velocity. It arrives at rest at t_c - arrive_lead if there is time to
+       brake. If not, it is at the target at t_c, still braking (or as soon as the velocity
+       limits allow), and stops just beyond it. Blocked moves follow Kinematics.route's
+       waypoints.
 
     Mean-only (use_uncertainty=False) targets the catch pose for the belief's planning path.
 
@@ -136,7 +181,7 @@ class ReplanPlanner:
     seed: int = 0
     replan_dt: float = 0.05
     final_lead: float = 0.1  # last re-plan this long before the catch
-    arrive_lead: float = 0.03  # arrive this long before the catch, to let tracking settle
+    arrive_lead: float = 0.03  # when arriving at rest, arrive this long before the catch, to let tracking settle
     reselect_dist: float = 0.2  # re-choose the catch time if the planned catch point moves this far
     resolve_sigmas: float = 2.5  # a scenario is distinguishable this many spreads from the aim (90% in 3D)
     cup_tolerance: float = 0.03  # catch-point error the cup absorbs without a correction
@@ -229,10 +274,14 @@ class ReplanPlanner:
         return target, (q_mean if waiting else target), name
 
     @staticmethod
-    def _segment(kin, q_now, v_now, target, time_left):
-        """Cubic from the current reference state to target, or None if its path hits the room."""
-        segment = HermiteTrajectory(q_now.copy(), v_now.copy(), target, max(time_left, min_move_time(q_now, target)))
-        return None if kin.path_collides(segment, segment.T) else segment
+    def _segment(kin, q_now, v_now, target, time_left, lead=0.0):
+        """Move from the current reference state to target, or None if its path hits the room.
+        It arrives at rest `lead` before time_left is up, or failing that, moving when it is up."""
+        move = lambda T: ArrivalTrajectory(q_now.copy(), v_now.copy(), target, T, lo=kin.lo, hi=kin.hi)
+        segment = move(time_left - lead)
+        if lead and not segment.at_rest:
+            segment = move(time_left)
+        return None if kin.path_collides(segment, segment.T_stop) else segment
 
     def __call__(self, kin: Kinematics, throw: Throw, cone_deg: float):
         predictor = self.predictor_for(throw)
@@ -241,8 +290,11 @@ class ReplanPlanner:
         belief = predictor(t_start)
         k, to_mean = plan_ik_catch(kin, throw, cone_deg, belief=belief, t_start=t_start)
         # With a blocking pillar, an early belief can put every likely outcome out of reach
-        # (e.g. most predicted balls hit the pillar): wait in the ready pose and try again.
-        while kin.pillar is not None and np.array_equal(to_mean.q1, to_mean.q0) and t_start < throw.times[k] - 0.3:
+        # (e.g. most predicted balls hit the pillar), and a belief with a limited horizon may
+        # not reach the catch zone yet: wait in the ready pose and try again.
+        def may_improve(belief):
+            return kin.pillar is not None or np.isfinite(belief.t_end)
+        while may_improve(belief) and np.array_equal(to_mean.q1, to_mean.q0) and t_start < throw.times[k] - 0.3:
             t_start += self.replan_dt
             belief = predictor(t_start)
             k, to_mean = plan_ik_catch(kin, throw, cone_deg, belief=belief, t_start=t_start)
@@ -273,9 +325,9 @@ class ReplanPlanner:
             self.last.choices.append(choice)
             self.last.n_replans += 1
             t_seg, t_r, first = t_r, t_r + self.replan_dt, False
-            segment = self._segment(kin, q_now, v_now, target, t_c - self.arrive_lead - t_seg)
+            segment = self._segment(kin, q_now, v_now, target, t_c - t_seg, self.arrive_lead)
             if segment is None:
-                segment = self._segment(kin, q_now, v_now, q_guess, t_c - self.arrive_lead - t_seg)
+                segment = self._segment(kin, q_now, v_now, q_guess, t_c - t_seg, self.arrive_lead)
             if segment is None and kin.pillar is not None:  # blocked: head for the route's next waypoint
                 waypoints = kin.route(q_now, target) or kin.route(q_now, q_guess)
                 if waypoints is not None and len(waypoints) > 1:
@@ -288,21 +340,17 @@ class ReplanPlanner:
         return k, SegmentedReference(segments)
 
 
-def synthetic_predictor_for(seed: int = 0, occlusion: bool = False, **kwargs) -> Callable[[Throw], SyntheticPredictor]:
-    """predictor_for factory: a SyntheticPredictor per throw, seeded from the throw so that
-    every planner compared on the same throw sees the same prediction errors. With
-    occlusion, the belief only sharpens while the camera can see the ball."""
-    def make(throw: Throw) -> SyntheticPredictor:
-        throw_seed = int(abs(throw.p0).sum() * 1e6) % (2**31) + seed
-        seen = visible(throw.room, throw.pos) if occlusion else None
-        return SyntheticPredictor(throw, seed=throw_seed, seen=seen, **kwargs)
-    return make
+def board_materials_for(stage: int):
+    """The `board_materials` a model trained on this stage would have learned: stage 2 boards
+    are one of three named materials; later stages randomize them over the whole range (None)."""
+    return [MATERIALS[name] for name in NAMED_BOARD_MATERIALS] if stage == 2 else None
 
 
 def particle_predictor_for(seed: int = 0, occlusion: bool = False, **kwargs) -> Callable[[Throw], ParticlePredictor]:
-    """predictor_for factory for the multimodal ParticlePredictor, seeded from the throw like
-    synthetic_predictor_for. The last throw's predictor (and its cached beliefs) is reused,
-    so planners compared on the same throw share it."""
+    """predictor_for factory: a ParticlePredictor per throw, seeded from the throw so that
+    every planner compared on the same throw sees the same observations. With occlusion,
+    the ball is only observed while the camera can see it. The last throw's predictor (and
+    its cached beliefs) is reused, so planners compared on the same throw share it."""
     last: dict = {}
 
     def make(throw: Throw) -> ParticlePredictor:
@@ -311,4 +359,15 @@ def particle_predictor_for(seed: int = 0, occlusion: bool = False, **kwargs) -> 
             seen = visible(throw.room, throw.pos) if occlusion else None
             last.update(throw=throw, predictor=ParticlePredictor(throw, seed=throw_seed, seen=seen, **kwargs))
         return last["predictor"]
+    return make
+
+
+def synthetic_predictor_for(seed: int = 0, occlusion: bool = False, min_std: float = MODEL_MIN_STD,
+                            **kwargs) -> Callable[[Throw], SyntheticPredictor]:
+    """predictor_for factory for the single-Gaussian SyntheticPredictor, on the same
+    particles as particle_predictor_for with the same arguments."""
+    particles_for = particle_predictor_for(seed, occlusion, **kwargs)
+
+    def make(throw: Throw) -> SyntheticPredictor:
+        return SyntheticPredictor(throw, min_std=min_std, particles=particles_for(throw))
     return make

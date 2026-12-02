@@ -1,0 +1,408 @@
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Catch Replay 3D</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Layout: a one-screen instrument. Clip strip on top, the 3D view filling the middle with a
+   readout and legend floating over it, and a transport bar (timeline with event ticks) below. */
+:root {
+  --bg: #f3f4f1; --panel: #ffffff; --line: #d5d8d0; --fg: #1d2420; --muted: #5d665f;
+  --scene: #e4e7e1; --ball: #e2622b; --predict: #2a78d6; --caught: #1f8f52; --missed: #c2362f;
+  --chip: #e9ebe5; --chip-on: #1d2420; --chip-on-fg: #f3f4f1; --overlay: rgba(255, 255, 255, 0.86);
+  --display: "Space Grotesk", "Inter", system-ui, sans-serif;
+  --text: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #141815; --panel: #1c211d; --line: #323a33; --fg: #e8ece6; --muted: #9aa59c;
+    --scene: #0f1210; --ball: #f0763f; --predict: #5a9df0; --caught: #45c07f; --missed: #ef6a61;
+    --chip: #262c27; --chip-on: #e8ece6; --chip-on-fg: #141815; --overlay: rgba(28, 33, 29, 0.86);
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #141815; --panel: #1c211d; --line: #323a33; --fg: #e8ece6; --muted: #9aa59c;
+  --scene: #0f1210; --ball: #f0763f; --predict: #5a9df0; --caught: #45c07f; --missed: #ef6a61;
+  --chip: #262c27; --chip-on: #e8ece6; --chip-on-fg: #141815; --overlay: rgba(28, 33, 29, 0.86);
+  color-scheme: dark;
+}
+html, body { height: 100%; }
+body { background: var(--bg); color: var(--fg); font-family: var(--text); font-size: 14px; display: flex; flex-direction: column; }
+.bar { padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+header.bar { padding-block: 10px 8px; display: flex; flex-direction: column; gap: 8px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.titleline { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+h1 { font-family: var(--display); font-size: 18px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+.sub { color: var(--muted); font-size: 12.5px; }
+.clips { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+.clip { flex: none; display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 999px; border: 1px solid transparent;
+  background: var(--chip); color: var(--fg); font: 500 12.5px var(--text); cursor: pointer; white-space: nowrap; }
+.clip .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--missed); }
+.clip.caught .dot { background: var(--caught); }
+.clip[aria-pressed="true"] { background: var(--chip-on); color: var(--chip-on-fg); }
+.clip:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--predict); outline-offset: 2px; }
+main { flex: 1; min-height: 0; position: relative; background: var(--scene); }
+#view { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+#view:active { cursor: grabbing; }
+.float { position: absolute; background: var(--overlay); border: 1px solid var(--line); border-radius: 8px; backdrop-filter: blur(6px); }
+#readout { top: 10px; left: max(12px, env(safe-area-inset-left, 0px)); padding: 9px 12px; max-width: min(330px, calc(100% - 24px)); display: flex; flex-direction: column; gap: 4px; }
+#outcome { font-family: var(--display); font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+#outcome .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--missed); }
+#outcome.caught .dot { background: var(--caught); }
+#detail, #belief { color: var(--muted); font-size: 12.5px; line-height: 1.4; }
+#belief b { color: var(--predict); font-weight: 600; }
+#legend { right: max(12px, env(safe-area-inset-right, 0px)); top: 10px; padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; }
+#legend label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+#legend .key { width: 16px; height: 0; border-top: 3px solid var(--ball); }
+#legend .key.predict { border-top: 3px dashed var(--predict); }
+#legend .key.blob { height: 10px; width: 10px; margin: 0 3px; border: 0; border-radius: 50%; background: var(--predict); opacity: 0.45; }
+#legend .key.wall { height: 10px; border: 1px solid var(--muted); border-radius: 2px; }
+#hint { left: 50%; transform: translateX(-50%); bottom: 10px; padding: 5px 10px; font-size: 12px; color: var(--muted); white-space: nowrap; max-width: calc(100% - 24px); overflow: hidden; text-overflow: ellipsis; }
+#views { right: max(12px, env(safe-area-inset-right, 0px)); bottom: 10px; padding: 4px; display: flex; gap: 4px; }
+button, select { font: 500 12.5px var(--text); color: var(--fg); background: var(--chip); border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; cursor: pointer; }
+#views button { border: 0; background: transparent; padding: 5px 8px; }
+#views button:hover { background: var(--chip); }
+footer.bar { padding-block: 10px 12px; background: var(--panel); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
+.timeline { position: relative; padding-top: 16px; }
+#scrub { width: 100%; margin: 0; accent-color: var(--ball); }
+#ticks { position: absolute; left: 8px; right: 8px; top: 0; height: 16px; pointer-events: none; }
+.tick { position: absolute; top: 0; transform: translateX(-50%); font: 500 10.5px var(--mono); color: var(--muted); white-space: nowrap; pointer-events: auto; cursor: pointer;
+  background: none; border: 0; padding: 0 0 0 0; }
+.tick::after { content: ""; position: absolute; left: 50%; top: 13px; height: 7px; border-left: 2px solid var(--muted); }
+.tick.catch { color: var(--fg); } .tick.catch::after { border-color: var(--fg); }
+.controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+#play { min-width: 76px; background: var(--chip-on); color: var(--chip-on-fg); border-color: var(--chip-on); font-weight: 600; }
+#clock { font: 500 13px var(--mono); font-variant-numeric: tabular-nums; min-width: 118px; }
+.controls label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; }
+.spacer { flex: 1; }
+#fail { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; text-align: center; color: var(--muted); }
+@media (max-width: 560px) { #legend { top: auto; bottom: 52px; } #hint { display: none; } h1 { font-size: 16px; } }
+</style>
+
+<header class="bar">
+  <div class="titleline"><h1>Catch Replay 3D</h1><span class="sub" id="setup"></span></div>
+  <div class="clips" id="clips" role="group" aria-label="Throws"></div>
+</header>
+<main>
+  <canvas id="view" aria-label="3D replay of the throw. Drag to orbit, scroll to zoom."></canvas>
+  <div class="float" id="readout">
+    <div id="outcome"><span class="dot"></span><span id="outcome-text"></span></div>
+    <div id="detail"></div>
+    <div id="belief"></div>
+  </div>
+  <div class="float" id="legend">
+    <label><input type="checkbox" id="show-path" checked><span class="key"></span>True ball path</label>
+    <label><input type="checkbox" id="show-predict" checked><span class="key predict"></span>Predicted path</label>
+    <label><input type="checkbox" id="show-blob" checked><span class="key blob"></span>90% region at catch time</label>
+    <label><input type="checkbox" id="show-walls" checked><span class="key wall"></span>Walls and ceiling</label>
+  </div>
+  <div class="float" id="hint">Drag to orbit · scroll or pinch to zoom · right-drag to pan</div>
+  <div class="float" id="views">
+    <button type="button" data-view="default">Default view</button>
+    <button type="button" data-view="top">Top</button>
+    <button type="button" data-view="side">Side</button>
+    <button type="button" data-view="robot">From the robot</button>
+  </div>
+  <div id="fail" hidden>This page needs WebGL and the three.js library, which could not be loaded here.</div>
+</main>
+<footer class="bar">
+  <div class="timeline"><div id="ticks"></div><input type="range" id="scrub" min="0" max="1" step="0.001" value="0" aria-label="Time in the throw"></div>
+  <div class="controls">
+    <button type="button" id="play">Pause</button>
+    <span id="clock">0.00 s / 0.00 s</span>
+    <label>Speed <select id="speed"><option value="0.1">0.1×</option><option value="0.25">0.25×</option><option value="0.5" selected>0.5×</option><option value="1">1×</option></select></label>
+    <label><input type="checkbox" id="loop" checked>Loop</label>
+    <span class="spacer"></span>
+    <span class="sub">Space plays or pauses · ← → step one frame</span>
+  </div>
+</footer>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+const DATA = /*__DATA__*/null;
+(function () {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const canvas = $("view");
+  let renderer;
+  try {
+    if (!window.THREE || !THREE.OrbitControls || !DATA) throw new Error("missing library or data");
+    renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  } catch (err) {
+    $("fail").hidden = false;
+    return;
+  }
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.outputEncoding = THREE.sRGBEncoding;
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(45, 1, 0.05, 80);
+  camera.up.set(0, 0, 1); // the simulation's z is up
+  const controls = new THREE.OrbitControls(camera, canvas);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.12;
+  controls.maxDistance = 25;
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x5a5348, 0.85));
+  const sun = new THREE.DirectionalLight(0xffffff, 0.75);
+  sun.position.set(2.5, -1.5, 6);
+  scene.add(sun);
+
+  const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const quat = (q) => new THREE.Quaternion(q[1], q[2], q[3], q[0]); // (w, x, y, z) -> three's (x, y, z, w)
+  function bytes(b64) {
+    const s = atob(b64), out = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+    return out.buffer;
+  }
+
+  // ---- The arm, cup and ball: one group per body, moved every frame.
+  const meshGeometry = DATA.meshes.map((m) => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(bytes(m.v)), 3));
+    g.setIndex(new THREE.BufferAttribute(new Uint16Array(bytes(m.f)), 1));
+    g.computeVertexNormals();
+    return g;
+  });
+  function shape(geom) {
+    const s = geom.size;
+    if (geom.type === "mesh") return meshGeometry[geom.mesh];
+    if (geom.type === "box") return new THREE.BoxGeometry(2 * s[0], 2 * s[1], 2 * s[2]);
+    if (geom.type === "sphere") return new THREE.SphereGeometry(s[0], 24, 16);
+    const cyl = new THREE.CylinderGeometry(s[0], s[0], 2 * s[1], 32); // three's axis is y, the simulation's is z
+    cyl.rotateX(Math.PI / 2);
+    return cyl;
+  }
+  function solid(geom) {
+    const [r, g, b, a] = geom.rgba;
+    const material = new THREE.MeshStandardMaterial({ color: new THREE.Color(r, g, b), roughness: 0.65, metalness: 0.05 });
+    if (a < 0.999) { material.transparent = true; material.opacity = a; }
+    const mesh = new THREE.Mesh(shape(geom), material);
+    mesh.position.fromArray(geom.pos);
+    mesh.quaternion.copy(quat(geom.quat));
+    return mesh;
+  }
+  const bodies = DATA.bodies.map(() => { const g = new THREE.Group(); scene.add(g); return g; });
+  DATA.geoms.forEach((geom) => bodies[geom.body].add(solid(geom)));
+
+  // ---- Per-clip things: the room, the true path, the prediction.
+  const room = new THREE.Group(), walls = new THREE.Group();
+  room.add(walls);
+  scene.add(room);
+  const pathLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial());
+  const flownLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial());
+  const predictLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineDashedMaterial({ dashSize: 0.06, gapSize: 0.04 }));
+  const blob = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 20), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.28, depthWrite: false }));
+  const blobCore = new THREE.Mesh(new THREE.SphereGeometry(0.018, 12, 8), new THREE.MeshBasicMaterial());
+  const bounceMarks = new THREE.Group();
+  [pathLine, flownLine, predictLine, blob, blobCore, bounceMarks].forEach((o) => scene.add(o));
+  pathLine.material.transparent = true;
+  pathLine.material.opacity = 0.35;
+
+  function paint() { // scene colors follow the page's theme
+    renderer.setClearColor(new THREE.Color(css("--scene")));
+    const ball = new THREE.Color(css("--ball")), predict = new THREE.Color(css("--predict"));
+    pathLine.material.color = ball; flownLine.material.color = ball;
+    predictLine.material.color = predict; blob.material.color = predict; blobCore.material.color = predict;
+    bounceMarks.children.forEach((m) => m.material.color = ball);
+  }
+  new MutationObserver(paint).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paint);
+
+  function points(flat) {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(flat), 3));
+    return g;
+  }
+
+  let clip = null, clipIndex = -1, time = 0, playing = true, lastStamp = null, beliefShown = -2, holdUntil = 0;
+
+  function loadClip(i) {
+    clipIndex = i;
+    clip = DATA.clips[i];
+    while (walls.children.length) walls.remove(walls.children[0]);
+    room.children.slice().forEach((c) => { if (c !== walls) room.remove(c); });
+    clip.room.forEach((geom) => {
+      const mesh = solid(geom);
+      const see_through = geom.rgba[3] < 0.5; // walls and ceiling: keep them faint so the inside stays visible
+      if (see_through) {
+        mesh.material.opacity = Math.max(geom.rgba[3], 0.1);
+        mesh.material.depthWrite = false;
+        mesh.material.side = THREE.DoubleSide;
+      }
+      (see_through ? walls : room).add(mesh);
+    });
+    pathLine.geometry.dispose();
+    pathLine.geometry = points(clip.path);
+    while (bounceMarks.children.length) bounceMarks.remove(bounceMarks.children[0]);
+    clip.bounces.forEach((b) => {
+      const ring = new THREE.Mesh(new THREE.SphereGeometry(0.03, 12, 8), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.6 }));
+      ring.position.fromArray(b.p);
+      bounceMarks.add(ring);
+    });
+    paint();
+
+    document.querySelectorAll(".clip").forEach((el, k) => el.setAttribute("aria-pressed", String(k === i)));
+    $("outcome").className = clip.caught ? "caught" : "";
+    $("outcome-text").textContent = clip.caught ? "Caught" : "Missed";
+    $("detail").textContent = clip.detail;
+    const end = clip.times[clip.times.length - 1];
+    $("scrub").max = end.toFixed(3);
+    const ticks = $("ticks");
+    ticks.textContent = "";
+    clip.events.forEach((e) => {
+      const tick = document.createElement("button");
+      tick.type = "button";
+      tick.className = "tick" + (e.kind === "catch" ? " catch" : "");
+      tick.style.left = (100 * e.t / end) + "%";
+      tick.textContent = e.label;
+      tick.title = e.title;
+      tick.addEventListener("click", () => { setPlaying(false); setTime(e.t); });
+      ticks.appendChild(tick);
+    });
+    beliefShown = -2;
+    setTime(0);
+    try { localStorage.setItem("catch-replay-clip", clip.id); } catch (err) { /* storage is optional */ }
+  }
+
+  const va = new THREE.Vector3(), vb = new THREE.Vector3(), qa = new THREE.Quaternion(), qb = new THREE.Quaternion();
+  function setTime(t) {
+    const times = clip.times, n = times.length;
+    time = Math.min(Math.max(t, 0), times[n - 1]);
+    let i = 0;
+    while (i < n - 2 && times[i + 1] <= time) i++;
+    const f = Math.min(Math.max((time - times[i]) / (times[i + 1] - times[i]), 0), 1);
+    const a = clip.frames[i], b = clip.frames[i + 1];
+    for (let k = 0; k < bodies.length; k++) { // 7 numbers per body: position, then quaternion (w, x, y, z)
+      const o = 7 * k;
+      va.set(a[o], a[o + 1], a[o + 2]); vb.set(b[o], b[o + 1], b[o + 2]);
+      bodies[k].position.copy(va).lerp(vb, f);
+      qa.set(a[o + 4], a[o + 5], a[o + 6], a[o + 3]); qb.set(b[o + 4], b[o + 5], b[o + 6], b[o + 3]);
+      bodies[k].quaternion.copy(qa).slerp(qb, f);
+    }
+    // The part of the true path already flown, drawn solid over the faint whole.
+    const flown = Math.max(2, Math.min(clip.path.length / 3, Math.ceil(time / clip.path_dt) + 1));
+    flownLine.geometry.dispose();
+    flownLine.geometry = points(clip.path.slice(0, 3 * flown));
+
+    // The newest prediction made at or before this moment.
+    let j = -1;
+    while (j < clip.beliefs.length - 1 && clip.beliefs[j + 1].t <= time + 1e-9) j++;
+    if (j !== beliefShown) {
+      beliefShown = j;
+      const belief = j >= 0 ? clip.beliefs[j] : null;
+      predictLine.geometry.dispose();
+      predictLine.geometry = points(belief ? belief.path : []);
+      if (belief) predictLine.computeLineDistances();
+      predictLine.userData.has = !!belief;
+      blob.userData.has = !!(belief && belief.at_catch);
+      if (blob.userData.has) {
+        blob.position.fromArray(belief.at_catch.mean);
+        blob.scale.fromArray(belief.at_catch.radii);
+        blobCore.position.copy(blob.position);
+      }
+      $("belief").innerHTML = belief
+        ? "Prediction from <b>" + belief.t.toFixed(2) + " s</b>" + (belief.at_catch
+          ? ": at the catch time it is off by " + belief.at_catch.error_cm.toFixed(1) + " cm, with a 90% region ±" + belief.at_catch.spread_cm.toFixed(1) + " cm wide"
+          : ": the catch time is no longer ahead")
+        : "No prediction yet: the planner first asks 0.10 s into the throw";
+    }
+    applyToggles();
+    $("scrub").value = time.toFixed(3);
+    $("clock").textContent = time.toFixed(2) + " s / " + times[n - 1].toFixed(2) + " s";
+  }
+
+  function applyToggles() {
+    pathLine.visible = flownLine.visible = bounceMarks.visible = $("show-path").checked;
+    predictLine.visible = $("show-predict").checked && !!predictLine.userData.has;
+    blob.visible = blobCore.visible = $("show-blob").checked && !!blob.userData.has;
+    walls.visible = $("show-walls").checked;
+  }
+  ["show-path", "show-predict", "show-blob", "show-walls"].forEach((id) => $(id).addEventListener("change", applyToggles));
+
+  function setPlaying(on) {
+    playing = on;
+    lastStamp = null;
+    holdUntil = 0;
+    $("play").textContent = on ? "Pause" : "Play";
+  }
+  $("play").addEventListener("click", () => {
+    if (!playing && time >= clip.times[clip.times.length - 1] - 1e-6) setTime(0);
+    setPlaying(!playing);
+  });
+  $("scrub").addEventListener("input", () => { setPlaying(false); setTime(parseFloat($("scrub").value)); });
+  window.addEventListener("keydown", (e) => {
+    if (e.target instanceof HTMLSelectElement || (e.target instanceof HTMLInputElement && e.target.type !== "range" && e.target.type !== "checkbox")) return;
+    if (e.code === "Space") { e.preventDefault(); $("play").click(); }
+    if (e.code === "ArrowRight" || e.code === "ArrowLeft") {
+      e.preventDefault();
+      setPlaying(false);
+      setTime(time + (e.code === "ArrowRight" ? 1 : -1) / 60);
+    }
+  });
+
+  const VIEWS = { // camera position and what it looks at, in metres
+    default: [[3.5, 2.2, 1.7], [0.9, 0, 0.6]],
+    top: [[1.2, -0.01, 7.5], [1.2, 0, 0]],
+    side: [[1.2, -5.2, 1.1], [1.2, 0, 0.9]],
+    robot: [[-1.1, 0, 1.5], [1.8, 0, 0.9]],
+  };
+  function setView(name) {
+    camera.position.fromArray(VIEWS[name][0]);
+    controls.target.fromArray(VIEWS[name][1]);
+    controls.update();
+  }
+  document.querySelectorAll("#views button").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
+
+  function resize() {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (!w || !h) return;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  }
+  new ResizeObserver(resize).observe(canvas);
+
+  // ---- Clip strip.
+  $("setup").textContent = DATA.setup;
+  DATA.clips.forEach((c, i) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "clip" + (c.caught ? " caught" : "");
+    b.innerHTML = '<span class="dot"></span>';
+    b.appendChild(document.createTextNode(c.label));
+    b.addEventListener("click", () => { loadClip(i); setPlaying(true); });
+    $("clips").appendChild(b);
+  });
+
+  let first = 0;
+  try { first = Math.max(0, DATA.clips.findIndex((c) => c.id === localStorage.getItem("catch-replay-clip"))); } catch (err) { first = 0; }
+  setView("default");
+  resize();
+  loadClip(first);
+  const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (still) { setPlaying(false); setTime(Math.min(clip.t_catch, clip.times[clip.times.length - 1])); }
+
+  // When looping, the last frame is held (holdUntil) before starting over.
+  function frame(stamp) {
+    if (playing) {
+      const end = clip.times[clip.times.length - 1];
+      if (holdUntil) {
+        if (stamp >= holdUntil) { holdUntil = 0; setTime(0); }
+      } else if (lastStamp !== null) {
+        const t = time + Math.min(stamp - lastStamp, 100) / 1000 * parseFloat($("speed").value);
+        if (t < end) setTime(t);
+        else {
+          setTime(end);
+          if ($("loop").checked) holdUntil = stamp + 900;
+          else setPlaying(false);
+        }
+      }
+      lastStamp = stamp;
+    }
+    controls.update();
+    renderer.render(scene, camera);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>

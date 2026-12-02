@@ -9,32 +9,33 @@ import torch
 
 from .config import TrajectoryConfig
 from .dataset import Split
-from .evaluate import rollout
+from .evaluate import future_predictions, rollout  # noqa: F401 (future_predictions is re-exported)
 from .model import Prediction, TrajectoryModel
 from .windows import WindowBatch, build_windows, sample_window_indices
 
 
-def future_predictions(pred: Prediction, cfg: TrajectoryConfig) -> Prediction:
-    """The N predictions that have targets: slot K-1 predicts future chunk 0, and so on."""
-    return Prediction(pred.mean[:, cfg.max_history - 1:], pred.logvar[:, cfg.max_history - 1:])
+def _masked(per_term: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    """Zero the terms of future chunks (B, N) that don't exist."""
+    return per_term if mask is None else per_term * mask[:, :, None, None]
 
 
-def gaussian_nll(pred: Prediction, targets: torch.Tensor) -> torch.Tensor:
-    """Summed over chunks, steps and axes, averaged over the batch. Constant term dropped."""
+def gaussian_nll(pred: Prediction, targets: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    """Summed over the chunks that exist (mask), steps and axes, averaged over the batch. Constant term dropped."""
     per_term = 0.5 * ((targets - pred.mean).square() * torch.exp(-pred.logvar) + pred.logvar)
-    return per_term.sum(dim=(1, 2, 3)).mean()
+    return _masked(per_term, mask).sum(dim=(1, 2, 3)).mean()
 
 
-def mean_squared_error(pred: Prediction, targets: torch.Tensor) -> torch.Tensor:
+def mean_squared_error(pred: Prediction, targets: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
     """Same reduction as gaussian_nll, on the mean only."""
-    return 0.5 * (targets - pred.mean).square().sum(dim=(1, 2, 3)).mean()
+    return 0.5 * _masked((targets - pred.mean).square(), mask).sum(dim=(1, 2, 3)).mean()
 
 
 def teacher_forced_loss(model: TrajectoryModel, batch: WindowBatch, walls: torch.Tensor,
                         use_mse: bool = False) -> tuple[torch.Tensor, Prediction]:
     """walls are (B, M, d), already indexed per sample."""
-    pred = future_predictions(model(batch.chunks, batch.time_offsets, batch.mask, walls, batch.p_now), model.cfg)
-    loss = mean_squared_error(pred, batch.targets) if use_mse else gaussian_nll(pred, batch.targets)
+    pred = model(batch.chunks, batch.time_offsets, batch.mask, walls, batch.n_history, batch.p_now)
+    pred = future_predictions(pred, batch.n_history, model.cfg)
+    loss = (mean_squared_error if use_mse else gaussian_nll)(pred, batch.targets, batch.target_mask)
     return loss, pred
 
 
@@ -69,16 +70,17 @@ def with_rollout_tokens(model: TrajectoryModel, batch: WindowBatch, walls: torch
     """
     if fraction <= 0.0:
         return batch
-    K, N = model.cfg.max_history, model.cfg.future_chunks
     chosen = torch.rand(batch.chunks.shape[0], generator=generator).to(batch.chunks.device) < fraction
     if not chosen.any():
         return batch
-    subset = WindowBatch(batch.chunks[chosen], batch.time_offsets[chosen], batch.mask[chosen], batch.targets[chosen],
-                         batch.p_now[chosen])
-    predicted = rollout(model, subset, walls[chosen]).mean
+    subset = batch.subset(chosen)
+    rolled = rollout(model, subset, walls[chosen]).chunks
+    # Only real future tokens are swapped: history stays observed, and tokens past the trajectory's end stay padding.
+    future = torch.arange(rolled.shape[1], device=rolled.device)[None] >= subset.n_history[:, None]
     chunks = batch.chunks.clone()
-    chunks[chosen, K:] = subset.p_now[:, None, None] + predicted[:, :N - 1]
-    return WindowBatch(chunks, batch.time_offsets, batch.mask, batch.targets, batch.p_now, batch.room_index)
+    chunks[chosen] = torch.where((future & subset.mask)[:, :, None, None], rolled, subset.chunks)
+    return WindowBatch(chunks, batch.time_offsets, batch.mask, batch.targets, batch.p_now, batch.n_history,
+                       batch.target_mask, batch.room_index)
 
 
 def fit(model: TrajectoryModel, split: Split, steps: int, noise_std: float, seed: int = 0,
@@ -112,9 +114,10 @@ def fit(model: TrajectoryModel, split: Split, steps: int, noise_std: float, seed
                               "train/grad_norm": grad_norm.item(),
                               "train/lr": scheduler.get_last_lr()[0],
                               "train/rollout_fraction": fraction,
-                              "train/sigma_m": (torch.exp(0.5 * pred.logvar).mean() * cfg.length_scale).item(),
-                              "train/rmse_m": ((pred.mean - batch.targets).square().sum(-1).mean().sqrt()
-                                               * cfg.length_scale).item()})
+                              "train/sigma_m": (torch.exp(0.5 * pred.logvar)[batch.target_mask].mean()
+                                                * cfg.length_scale).item(),
+                              "train/rmse_m": ((pred.mean - batch.targets).square().sum(-1)[batch.target_mask]
+                                               .mean().sqrt() * cfg.length_scale).item()})
         optimizer.step()
         scheduler.step()
         if on_eval is not None and ((step + 1) % eval_every == 0 or step + 1 == steps):
